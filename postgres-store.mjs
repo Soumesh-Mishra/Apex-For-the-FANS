@@ -21,8 +21,12 @@ export function createPostgresStore(connectionString){
  let ready;
  async function initialize(){
   if(!ready)ready=(async()=>{
-   await pool.query('CREATE TABLE IF NOT EXISTS apex_state (id integer PRIMARY KEY CHECK (id = 1), value jsonb NOT NULL)');
-   await pool.query('INSERT INTO apex_state(id,value) VALUES (1,$1::jsonb) ON CONFLICT (id) DO NOTHING',[JSON.stringify(empty())]);
+   await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.apex_state (id integer PRIMARY KEY CHECK (id = 1), value jsonb NOT NULL);
+    ALTER TABLE public.apex_state ENABLE ROW LEVEL SECURITY;
+    REVOKE ALL ON TABLE public.apex_state FROM PUBLIC;
+   `);
+   await pool.query('INSERT INTO public.apex_state(id,value) VALUES (1,$1::jsonb) ON CONFLICT (id) DO NOTHING',[JSON.stringify(empty())]);
   })().catch(error=>{ready=null;throw error;});
   return ready;
  }
@@ -34,11 +38,11 @@ export function createPostgresStore(connectionString){
     await client.query("SET LOCAL lock_timeout = '8s'");
     await client.query("SET LOCAL statement_timeout = '12s'");
     await client.query("SET LOCAL idle_in_transaction_session_timeout = '55s'");
-    const {rows}=await client.query('SELECT value FROM apex_state WHERE id=1 FOR UPDATE');
+    const {rows}=await client.query('SELECT value FROM public.apex_state WHERE id=1 FOR UPDATE');
     const store=snapshotStore(rows[0].value),before=JSON.stringify(rows[0].value),result=await action(store);
     if(result instanceof Response&&result.status>=500){await client.query('ROLLBACK');return result;}
     const after=JSON.stringify(store.snapshot());
-    if(after!==before)await client.query('UPDATE apex_state SET value=$1::jsonb WHERE id=1',[after]);
+    if(after!==before)await client.query('UPDATE public.apex_state SET value=$1::jsonb WHERE id=1',[after]);
     await client.query('COMMIT');return result;
    }catch(error){try{await client.query('ROLLBACK');}catch{broken=true;}throw error;}
    finally{client.release(broken);}

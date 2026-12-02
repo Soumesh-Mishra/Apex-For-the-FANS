@@ -21,7 +21,7 @@ assert.equal((await request('/api/predictions')).status,503,'Disable shared stor
 assert.equal((await request('/api/cron/settle')).status,401,'Protect scheduled settlement');
 assert.equal((await request('/api/auth/signout',{method:'POST',headers:{Origin:'https://evil.test'}})).status,403);
 assert.equal((await request('/api/auth/signout',{method:'POST',headers:{Origin:'https://apex.test'}})).status,200);
-assert.equal((await request('/api/auth/google',{method:'POST',body:'x'.repeat(22001)})).status,413);
+assert.equal((await request('/api/auth/password/login',{method:'POST',body:'x'.repeat(22001)})).status,413);
 assert((await readFile('vercel-public/index.html','utf8')).includes('href="/pit-wall#overview"'));
 const html=await readFile('vercel-public/pit-wall.html','utf8');assert(!/__[A-Z_]+__/.test(html));
 for(const name of ['strategy-view','paddock-view','timing-view','calendar-view','leagues-view'])assert(html.includes('id="'+name+'"'),name);

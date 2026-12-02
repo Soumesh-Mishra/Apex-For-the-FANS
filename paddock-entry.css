@@ -23,6 +23,4 @@ body[data-embedded="true"] .preview-notice{display:none}
 .email-signin input{min-width:0;width:100%;min-height:44px;padding:10px 12px;color:inherit;background:#15161a;border:1px solid #62626b;border-radius:6px;font:inherit}
 .email-signin input:focus-visible{outline:2px solid var(--accent,#ff302e);outline-offset:2px}
 .email-signin .entry-primary{min-height:44px;width:100%;justify-content:center}
-.email-signin .entry-primary:disabled{opacity:.65;cursor:wait}
-.email-actions{display:flex;flex-wrap:wrap;gap:14px}
-.email-actions button{min-height:44px}
+.email-signin .entry-primary:disabled{opacity:.65;cursor:default}

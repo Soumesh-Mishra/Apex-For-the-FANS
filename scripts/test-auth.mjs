@@ -1,99 +1,83 @@
-import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
-import {createPredictionStore} from '../prediction-store.mjs';
-const source=await readFile('dist/server/index.js','utf8');
-const worker=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
-const origin='https://apex.test';
-const env={GOOGLE_CLIENT_ID:'123-test.apps.googleusercontent.com',APEX_SESSION_SECRET:'test-only-session-secret-32-bytes-minimum-not-production'};
-const identity={'oai-authenticated-user-id':'test-platform-user'};
-const get=(path,environment=env,extra={})=>worker.default.fetch(new Request(origin+path,{headers:{...identity,...extra}}),environment);
-const configResponse=await get('/api/auth/config');const config=await configResponse.json();
-assert(config.enabled);assert.equal(configResponse.headers.get('cache-control'),'no-store');
-const flowCookie=configResponse.headers.get('set-cookie').split(';')[0];assert.match(configResponse.headers.get('set-cookie'),/Secure; HttpOnly; SameSite=Lax/);
-const now=Math.floor(Date.now()/1000);
-const claims={iss:'https://accounts.google.com',aud:env.GOOGLE_CLIENT_ID,sub:'test-google-subject',nonce:config.nonce,email:'test@example.com',email_verified:true,name:'Test Driver',iat:now,exp:now+3600};
-const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
-const publicKey={...await crypto.subtle.exportKey('jwk',pair.publicKey),kid:'test-google-key',alg:'RS256',use:'sig'};
-const encode=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
-async function jwt(patch={},header={}){const body=encode({alg:'RS256',kid:'test-google-key',typ:'JWT',...header})+'.'+encode({...claims,...patch});const signature=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',pair.privateKey,new TextEncoder().encode(body));return body+'.'+Buffer.from(signature).toString('base64url')}
-const realFetch=globalThis.fetch;
-globalThis.fetch=async request=>{assert.equal(String(request),'https://www.googleapis.com/oauth2/v3/certs');return Response.json({keys:[publicKey]},{headers:{'Cache-Control':'public,max-age=3600'}})};
-const post=(token,options={})=>worker.default.fetch(new Request(origin+'/api/auth/google',{method:'POST',headers:{Origin:options.origin||origin,'Content-Type':'application/json',Cookie:options.cookie??flowCookie,...identity},body:JSON.stringify({credential:token,csrf:options.csrf??config.csrf})}),env);
-try{
- const validToken=await jwt();const valid=await post(validToken);assert.equal(valid.status,200);const payload=await valid.json();assert.equal(payload.user.name,'Test Driver');assert.equal(payload.credential,undefined);
- const sessionCookie=valid.headers.getSetCookie().find(value=>value.startsWith('__Host-apex_session=')).split(';')[0];
- const me=await(await get('/api/auth/me',env,{Cookie:sessionCookie})).json();assert.equal(me.user.id,'google:test-google-subject');
- assert.equal((await(await get('/api/auth/me',env,{Cookie:sessionCookie,'oai-authenticated-user-id':'another-platform-user'})).json()).user,null,'Session bound to hosting identity');
- const tampered=sessionCookie.replace(/=./,'=x');assert.equal((await(await get('/api/auth/me',env,{Cookie:tampered})).json()).user,null);
- assert.equal((await post(validToken,{origin:'https://other.test'})).status,403);assert.equal((await post(validToken,{csrf:'wrong'})).status,403);assert.equal((await post(validToken,{cookie:''})).status,403);
- for(const patch of [{aud:'wrong.apps.googleusercontent.com'},{iss:'https://other.test'},{exp:now-1},{iat:now+1000},{nonce:'wrong'},{email_verified:false},{sub:''}])assert.equal((await post(await jwt(patch))).status,401,JSON.stringify(patch));
- assert.equal((await post(await jwt({},{alg:'HS256'}))).status,401);
- const parts=validToken.split('.');parts[2]=(parts[2][0]==='A'?'B':'A')+parts[2].slice(1);assert.equal((await post(parts.join('.'))).status,401,'Forged signature rejected');
- const logout=await worker.default.fetch(new Request(origin+'/api/auth/signout',{method:'POST',headers:{Origin:origin,Cookie:sessionCookie,...identity}}),env);assert.equal(logout.status,200);assert.equal(logout.headers.getSetCookie().length,3);assert(logout.headers.getSetCookie().every(value=>value.includes('Max-Age=0')));
- assert.equal((await(await get('/api/auth/config',{})).json()).enabled,false,'No fake sign-in without configuration');
- assert.equal((await(await get('/api/auth/me',{})).json()).user,null);
- const disabled=await worker.default.fetch(new Request(origin+'/api/auth/google',{method:'POST'}),{});assert.equal(disabled.status,503);
- const login=await get('/login');assert.equal(login.status,200);const html=await login.text();for(const match of html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g)){if(match[1].includes('type="module"')){const checked=spawnSync(process.execPath,['--input-type=module','--check'],{input:match[2],encoding:'utf8'});assert.equal(checked.status,0,checked.stderr);}else new vm.Script(match[2]);}assert(!html.includes('__TEAM_'));assert(html.includes('accounts.google.com/gsi/client'));
- assert.equal((await get('/privacy')).status,200);
- console.log('Passed Google signature/issuer/audience/expiry/nonce checks, CSRF/origin checks, hosting identity binding, session tampering, logout, unconfigured state and login script syntax.');
-}finally{globalThis.fetch=realFetch}
+import {readFile} from 'node:fs/promises';
+import worker from '../dist/server/index.js';
 
-const store=createPredictionStore(':memory:');
-const {GOOGLE_CLIENT_ID,...sessionEnv}=env;
-const emailEnv={...sessionEnv,RESEND_API_KEY:'resend-fixture',APEX_EMAIL_FROM:'APEX <signin@example.com>',AUTH_STORE:async action=>action(store)};
-let delivered=[],rejectDelivery=false;
-globalThis.fetch=async(url,options)=>{
- assert.equal(url,'https://api.resend.com/emails');
- assert.equal(options.headers.Authorization,'Bearer resend-fixture');
- if(rejectDelivery)return Response.json({message:'Fixture outage'},{status:503});
- const {to,text}=JSON.parse(options.body);
- delivered.push({address:to[0],code:text.match(/\b\d{6}\b/)[0]});
- return Response.json({id:'fixture'});
+const origin='https://apex.test';
+const env={
+ SUPABASE_URL:'https://apex-fixture.supabase.co',
+ SUPABASE_PUBLISHABLE_KEY:'sb_publishable_fixture',
+ APEX_SESSION_SECRET:'test-only-session-secret-32-bytes-minimum-not-production'
 };
-const emailPost=(action,body,{cookie='',requestOrigin=origin,scope=identity,environment=emailEnv}={})=>
- worker.default.fetch(new Request(origin+'/api/auth/email/'+action,{method:'POST',headers:{Origin:requestOrigin,'Content-Type':'application/json',Cookie:cookie,...scope},body:JSON.stringify(body)}),environment);
+const email='fan@gmail.com',password='separate-apex-passphrase';
+const profile={id:'918f86be-030e-457a-811f-a57bb3fd9ee7',email};
+const nativeFetch=globalThis.fetch;
+let calls=[],outcome='success';
+globalThis.fetch=async (url,init)=>{
+ const endpoint=new URL(url);
+ assert.equal(endpoint.origin,env.SUPABASE_URL);
+ assert.equal(init.headers.apikey,env.SUPABASE_PUBLISHABLE_KEY);
+ assert.equal(init.redirect,'error');
+ const body=JSON.parse(init.body);
+ assert.deepEqual({email:body.email,password:body.password},{email,password});
+ calls.push(endpoint.pathname);
+ if(endpoint.pathname==='/auth/v1/signup'){
+  assert.equal(endpoint.searchParams.get('redirect_to'),origin+'/login');
+  assert.match(body.code_challenge,/^[A-Za-z0-9_-]{43}$/);
+  return Response.json(profile);
+ }
+ assert.equal(endpoint.searchParams.get('grant_type'),'password');
+ if(outcome==='invalid')return Response.json({error_code:'invalid_credentials'},{status:400});
+ if(outcome==='unconfirmed')return Response.json({error_code:'email_not_confirmed'},{status:400});
+ if(outcome==='limited')return Response.json({},{status:429});
+ if(outcome==='offline')throw Error('Provider disconnected');
+ return Response.json({access_token:'provider-token',expires_in:3600,user:outcome==='mismatch'?{...profile,email:'another@gmail.com'}:profile});
+};
+
+const call=(path,init={},config=env)=>worker.fetch(new Request(origin+'/api/auth/'+path,init),config);
+const post=(path,body,headers={},config=env)=>call(path,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',...headers},body:JSON.stringify(body)},config);
 try{
- const email='fan@example.com';
- assert.equal((await(await get('/api/auth/me',emailEnv)).json()).emailEnabled,true);
- assert.equal((await emailPost('start',{email},{environment:env})).status,503);
- assert.equal((await emailPost('start',{email},{requestOrigin:'https://other.test'})).status,403);
- assert.equal((await emailPost('start',{email:'invalid'})).status,400);
- const start=await emailPost('start',{email:' FAN@example.com '});
- assert.equal(start.status,200);
- assert.deepEqual(await start.json(),{ok:true});
- const flow=start.headers.get('set-cookie');
- assert.match(flow,/^__Host-apex_email_flow=.*Secure; HttpOnly; SameSite=Lax/);
- const cookie=flow.split(';')[0],code=delivered[0].code;
- assert.equal(delivered[0].address,email);
- assert.notEqual(store.read(state=>Object.values(state.emailAuth.addresses)[0].challenge.digest),code);
- assert.equal((await emailPost('start',{email})).status,429);
- assert.equal((await emailPost('verify',{email,code})).status,400);
- assert.equal((await emailPost('verify',{email,code},{cookie,scope:{}})).status,401);
- const wrong=code==='000000'?'000001':'000000';
- assert.equal((await emailPost('verify',{email,code:wrong},{cookie})).status,401);
- const attempts=await Promise.all([emailPost('verify',{email,code},{cookie}),emailPost('verify',{email,code},{cookie})]);
- assert.deepEqual(attempts.map(r=>r.status).sort(),[200,401]);
- const signedIn=attempts.find(r=>r.ok);
- const sessionCookie=signedIn.headers.getSetCookie().find(value=>value.startsWith('__Host-apex_session=')).split(';')[0];
- const me=await(await get('/api/auth/me',emailEnv,{Cookie:sessionCookie})).json();
+ assert.equal((await (await call('me')).json()).passwordEnabled,true);
+ assert.equal((await (await call('me',{},{})).json()).passwordEnabled,false);
+ assert.equal((await (await call('me',{},{...env,SUPABASE_URL:'https://fake.test'})).json()).passwordEnabled,false);
+ assert.equal((await post('password/login',{email,password},{},{})).status,503);
+ assert.equal((await post('password/login',{email,password},{Origin:'https://elsewhere.test'})).status,403);
+ assert.equal((await post('password/login',{email,password},{'Content-Type':'text/plain; note=application/json'})).status,403);
+ assert.equal((await post('password/login',{email,password:'x'.repeat(1100)})).status,413);
+ for(const address of ['fan@example.com','fan@gmail.com.example.com','fan@googlemail.com','@gmail.com']){
+  assert.equal((await post('password/login',{email:address,password})).status,400);
+  assert.equal((await post('password/signup',{email:address,password})).status,400);
+ }
+ assert.equal((await post('password/signup',{email,password:'short'})).status,400);
+ assert.equal(calls.length,0,'Invalid input cannot reach the provider');
+ assert.equal((await post('google',{})).status,404);
+ assert.equal((await post('email/start',{email})).status,404);
+ const signup=await post('password/signup',{email,password});
+ assert.deepEqual(await signup.json(),{confirmationRequired:true});
+ assert.equal(signup.headers.get('Set-Cookie'),null);
+ for(const [next,status] of [['invalid',401],['unconfirmed',401],['limited',429],['offline',503],['mismatch',503]]){
+  outcome=next;
+  assert.equal((await post('password/login',{email,password})).status,status,next);
+ }
+ outcome='success';
+ const signedIn=await post('password/login',{email:' FAN@GMAIL.COM ',password});
+ const cookie=signedIn.headers.get('Set-Cookie');
+ assert.match(cookie,/^__Host-apex_session=.*Max-Age=3600; Secure; HttpOnly; SameSite=Lax$/);
+ const response=await signedIn.text();
+ assert.equal(signedIn.status,200);
+ assert(!response.includes(password)&&!response.includes('provider-token'));
+ const session=cookie.split(';')[0];
+ const me=await (await call('me',{headers:{Cookie:session}})).json();
+ assert.equal(me.user.id,'supabase:'+profile.id);
  assert.equal(me.user.email,email);
- assert.match(me.user.id,/^email:/);
- assert.equal(me.googleEnabled,false);
- const second='second@example.com';
- const secondStart=await emailPost('start',{email:second});
- const secondCookie=secondStart.headers.get('set-cookie').split(';')[0],secondCode=delivered.at(-1).code;
- for(let i=0;i<5;i++)assert.equal((await emailPost('verify',{email:second,code:secondCode==='000000'?'000001':'000000'},{cookie:secondCookie})).status,i===4?429:401);
- assert.equal((await emailPost('verify',{email:second,code:secondCode},{cookie:secondCookie})).status,429);
- const expired='expired@example.com';
- const expiryStart=await emailPost('start',{email:expired});
- const expiryCookie=expiryStart.headers.get('set-cookie').split(';')[0],expiryCode=delivered.at(-1).code;
- store.transaction(state=>{for(const record of Object.values(state.emailAuth.addresses))if(record.challenge)record.challenge.expires=0;});
- assert.equal((await emailPost('verify',{email:expired,code:expiryCode},{cookie:expiryCookie})).status,401);
- rejectDelivery=true;
- const failed=await emailPost('start',{email:'failed@example.com'});
- assert.equal(failed.status,503);
- assert.equal(failed.headers.get('set-cookie'),null);
- console.log('Passed email code delivery, normalization, origin, cooldown, session isolation, single use, attempt cap, expiration and delivery failure.');
-}finally{globalThis.fetch=realFetch;store.close();}
+ assert.equal((await (await call('me',{headers:{Cookie:session+'x'}})).json()).user,null);
+ assert.equal((await (await call('me',{headers:{Cookie:session,'oai-authenticated-user-id':'different-host-user'}})).json()).user,null);
+ assert.equal((await post('signout',null,{Origin:'https://elsewhere.test'})).status,403);
+ assert.match((await post('signout',null)).headers.get('Set-Cookie'),/__Host-apex_session=; Path=\/; Max-Age=0/);
+ assert(calls.every(route=>route==='/auth/v1/token'||route==='/auth/v1/signup'));
+ const page=await (await worker.fetch(new Request(origin+'/login'))).text();
+ assert(page.includes('Gmail address')&&page.includes('type="password"'));
+ assert(!page.includes('Continue with Google')&&!page.includes('Six-digit code'));
+ new vm.Script(await readFile('login-entry-auth.js','utf8'));
+ console.log('Passed Gmail-only password sign-in, signup confirmation, provider outages and rate limits, origin, boundaries, session integrity, logout and login markup.');
+}finally{globalThis.fetch=nativeFetch;}
